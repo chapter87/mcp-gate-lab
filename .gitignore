@@ -1,0 +1,11 @@
+# Secrets and runtime state: never commit these
+.env
+.env.*
+!.env.example
+.okta.env
+.server.env
+keys/
+*.pem
+__pycache__/
+*.pyc
+*.log

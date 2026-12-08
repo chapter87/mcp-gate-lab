@@ -1,0 +1,106 @@
+<!--
+  mcp-gate: who called which MCP tool, and who was turned away at the door.
+
+  Deploy on the Wazuh manager as etc/rules/zz_mcpgate_rules.xml ("zz": it must load after
+  the base rule of this lab's key=value decoder, see nhilab_decoder.xml).
+
+  Events arrive as syslog/UDP:
+      src=mcpgate event=<call|denied|scope-denied|tool-error> path=<tool> remote=<address>
+      from=client=<client id>;reason=<why>;rid=<request tag>
+
+  Chain: 100650 (decoder base) -> 100780 (any mcp-gate event) -> 100781..100789.
+-->
+<group name="mcpgate,mcp,nhi,iam_lab,">
+
+  <rule id="100780" level="3">
+    <if_sid>100650</if_sid>
+    <field name="nhi_src">^mcpgate$</field>
+    <description>MCP gate: $(nhi_event) $(nhi_path) ($(nhi_from))</description>
+  </rule>
+
+  <rule id="100781" level="3">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^call$</field>
+    <description>MCP tool call: $(nhi_path) ($(nhi_from)) from $(srcip)</description>
+    <group>mcp_call,</group>
+  </rule>
+
+  <!-- The one tool that changes something. Every use is worth a line a person will read. -->
+  <rule id="100782" level="8">
+    <if_sid>100781</if_sid>
+    <field name="nhi_path">^disable_push_token$</field>
+    <description>MCP agent DISABLED an MFA token ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1531</id></mitre>
+    <group>mcp_call,mcp_write,</group>
+  </rule>
+
+  <rule id="100783" level="5">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^denied$</field>
+    <field name="nhi_from">reason=no-token;</field>
+    <description>MCP gate: request with no token from $(srcip)</description>
+    <group>mcp_denied,mcp_noise,</group>
+  </rule>
+
+  <!-- A real, valid agent asked for a tool its token does not cover. The authorization server
+       would not give it that scope, so it tried the tool anyway. -->
+  <rule id="100784" level="10">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^scope-denied$</field>
+    <description>MCP agent reached for a tool OUTSIDE its scope: $(nhi_path) ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1078.004</id></mitre>
+    <group>mcp_denied,privilege_escalation,</group>
+  </rule>
+
+  <!-- A genuine, unexpired, correctly addressed token, presented by somebody who cannot prove
+       they hold the key it is bound to. That is what a stolen token looks like. -->
+  <rule id="100785" level="12">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^denied$</field>
+    <field name="nhi_from">reason=bound-token-sent-as-bearer;|reason=no-proof;|reason=proof-wrong-key;</field>
+    <description>MCP gate: a VALID token was used WITHOUT its key ($(nhi_from)) from $(srcip): stolen access token</description>
+    <mitre><id>T1528</id><id>T1550.001</id></mitre>
+    <group>mcp_denied,credential_access,stolen_token,</group>
+  </rule>
+
+  <!-- A proof that was valid once: sent again, or for another request, or with another token. -->
+  <rule id="100786" level="12">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^denied$</field>
+    <field name="nhi_from">reason=proof-replayed;|reason=proof-wrong-request;|reason=proof-wrong-token;|reason=proof-stale;</field>
+    <description>MCP gate: a captured request proof was REUSED ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1550.001</id></mitre>
+    <group>mcp_denied,credential_access,replay,</group>
+  </rule>
+
+  <!-- Signed by the identity provider, for one of its real clients, but for a different
+       resource: a token another service was given, forwarded here. -->
+  <rule id="100787" level="10">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^denied$</field>
+    <field name="nhi_from">reason=wrong-audience;|reason=wrong-issuer;</field>
+    <description>MCP gate: a token issued for ANOTHER resource was presented ($(nhi_from)) from $(srcip)</description>
+    <mitre><id>T1550.001</id></mitre>
+    <group>mcp_denied,confused_deputy,</group>
+  </rule>
+
+  <rule id="100788" level="8">
+    <if_sid>100780</if_sid>
+    <field name="nhi_event">^denied$</field>
+    <field name="nhi_from">reason=bad-signature;|reason=malformed-token;|reason=expired;|reason=token-not-bound;|reason=proof-invalid;|reason=proof-cache-full;</field>
+    <description>MCP gate: token or proof refused ($(nhi_from)) from $(srcip)</description>
+    <group>mcp_denied,mcp_noise,</group>
+  </rule>
+
+  <!-- Counts only the two low-value refusals (no token, junk token). In Wazuh a frequency rule
+       fires INSTEAD of the event that completes the count, so counting the stolen-token and
+       replay rules here would now and then swallow exactly the alert that matters. -->
+  <rule id="100789" level="10" frequency="8" timeframe="60">
+    <if_matched_group>mcp_noise</if_matched_group>
+    <same_srcip />
+    <description>MCP gate: repeated refusals from $(srcip): something is working through the door</description>
+    <mitre><id>T1110</id></mitre>
+    <group>mcp_probe,</group>
+  </rule>
+
+</group>
